@@ -13,5 +13,9 @@ env/
 *.ass
 *.log
 
+# 設定・秘匿ファイル (example ファイルのみコミット対象)
+config.yaml
+wordlist.csv
+
 # OS
 .DS_Store

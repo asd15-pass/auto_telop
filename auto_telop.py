@@ -5,60 +5,228 @@ auto_telop.py
 別撮りの「音声」と「動画」から、自動文字起こしでテロップ(字幕)付きの動画を作るスクリプト。
 
 やること:
-1. 音声を faster-whisper で文字起こし(タイムスタンプ付き)
+1. 音声を faster-whisper (または --diarize 時は whisperX) で文字起こし
 2. テロップ用に長い文を自動改行
-3. ASS字幕ファイルを生成(フォント/色/位置などはASS_HEADERで自由に調整可)
-4. (任意) 動画の内蔵マイク音と音声ファイルを相互相関でマッチングし、自動でズレ(オフセット)を検出
-5. ffmpegで 動画 + 正式音声 + 字幕 を合成して1本のmp4に書き出す
-
-必要な準備:
-  pip install faster-whisper scipy numpy
-  ffmpeg を別途インストールし、PATHから呼べるようにしておく
+3. wordlist.csv の誤字補正辞書を適用
+4. ASS字幕ファイルを生成(スタイルは config.yaml で調整可)
+5. (任意) 動画の内蔵マイク音と音声ファイルを相互相関で自動同期
+6. ffmpeg で 映像 + 正式音声 + 字幕 を合成して1本のmp4に書き出す
 
 使い方の例:
-  # まずは自動同期なしで、手動オフセットを指定して実行
   python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 --offset 1.3
-
-  # 動画に環境音(マイク音)が入っている場合は自動同期を試す
   python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 --autosync
+  python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 --diarize
+  python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 --model medium
 
-  # モデルサイズや1行あたりの文字数を調整
-  python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 \
-      --model medium --max-chars 18
+オフセット符号の規約:
+  正 = 音声を遅らせる (音声が映像より先に始まっている)
+  負 = 音声を早める   (音声が映像より遅れて始まっている)
 """
 
 import argparse
+import csv
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import yaml as _yaml
+    _HAS_YAML = True
+except ImportError:
+    _HAS_YAML = False
+
 
 # ----------------------------------------------------------------------
-# 1. 文字起こし
+# 共通データ型
 # ----------------------------------------------------------------------
-def transcribe(audio_path: str, model_size: str = "large-v3", language: str = "ja"):
-    """faster-whisperで音声を文字起こしし、セグメント一覧を返す"""
+@dataclass
+class Segment:
+    start: float
+    end: float
+    text: str
+    speaker: str = ""
+
+
+# ----------------------------------------------------------------------
+# 1. 設定読み込み
+# ----------------------------------------------------------------------
+_DEFAULT_CONFIG: dict = {
+    "whisper": {
+        "model": "large-v3",
+        "language": "ja",
+        "max_chars": 20,
+    },
+    "style": {
+        "resolution": {"width": 1920, "height": 1080},
+        "font": "Noto Sans JP",
+        "font_size": 64,
+        "primary_color": "&H00FFFFFF",
+        "outline_color": "&H00000000",
+        "back_color": "&H64000000",
+        "bold": True,
+        "border_style": 1,
+        "outline_width": 4,
+        "alignment": 2,
+        "margin_v": 60,
+        "fade_ms": 0,
+    },
+    "diarize": {
+        "hf_token": "",
+        "speaker_colors": {
+            "SPEAKER_00": "&H00FFFFFF",
+            "SPEAKER_01": "&H0000FFFF",
+            "SPEAKER_02": "&H00FF00FF",
+            "default":    "&H00FFFFFF",
+        },
+    },
+    "encode": {
+        "preset": "medium",
+        "crf": 20,
+        "audio_bitrate": "192k",
+    },
+}
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    result = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(result.get(k), dict):
+            result[k] = _deep_merge(result[k], v)
+        else:
+            result[k] = v
+    return result
+
+
+def load_config(config_path: str | None = None) -> dict:
+    path = Path(config_path) if config_path else Path("config.yaml")
+    if not path.exists():
+        return _DEFAULT_CONFIG
+    if not _HAS_YAML:
+        print("[config] config.yaml が見つかりましたが pyyaml が未インストールです。デフォルト設定を使用します。", file=sys.stderr)
+        return _DEFAULT_CONFIG
+    with path.open(encoding="utf-8") as f:
+        user_cfg = _yaml.safe_load(f) or {}
+    cfg = _deep_merge(_DEFAULT_CONFIG, user_cfg)
+    print(f"[config] {path} を読み込みました")
+    return cfg
+
+
+# ----------------------------------------------------------------------
+# 2. 誤字補正辞書
+# ----------------------------------------------------------------------
+def load_wordlist(wordlist_path: str | None = None) -> dict[str, str]:
+    path = Path(wordlist_path) if wordlist_path else Path("wordlist.csv")
+    if not path.exists():
+        return {}
+    corrections: dict[str, str] = {}
+    with path.open(encoding="utf-8", newline="") as f:
+        for row in csv.reader(f):
+            if len(row) >= 2 and not row[0].startswith("#"):
+                corrections[row[0].strip()] = row[1].strip()
+    print(f"[wordlist] {len(corrections)} 件の補正ルールを読み込みました")
+    return corrections
+
+
+def correct_text(text: str, corrections: dict[str, str]) -> str:
+    for wrong, right in corrections.items():
+        text = text.replace(wrong, right)
+    return text
+
+
+# ----------------------------------------------------------------------
+# 3. 文字起こし (faster-whisper)
+# ----------------------------------------------------------------------
+def transcribe(audio_path: str, cfg: dict) -> list[Segment]:
+    """faster-whisper で音声を文字起こしし、セグメント一覧を返す"""
     from faster_whisper import WhisperModel
+
+    model_size = cfg["whisper"]["model"]
+    language = cfg["whisper"]["language"]
 
     print(f"[whisper] モデル読み込み中: {model_size}")
     model = WhisperModel(model_size, device="auto", compute_type="auto")
 
     print("[whisper] 文字起こし中(音声の長さによって数分かかります)...")
-    segments, info = model.transcribe(
+    raw_segments, info = model.transcribe(
         audio_path,
         language=language,
         word_timestamps=True,
-        vad_filter=True,          # 無音区間をスキップして精度アップ
+        vad_filter=True,
         vad_parameters=dict(min_silence_duration_ms=400),
     )
-    segments = list(segments)
+    segments = [Segment(start=s.start, end=s.end, text=s.text) for s in raw_segments]
     print(f"[whisper] 完了。検出言語: {info.language} / セグメント数: {len(segments)}")
     return segments
 
 
 # ----------------------------------------------------------------------
-# 2. テロップ整形(長文の自動改行)
+# 3b. 文字起こし + 話者分離 (whisperX)
+# ----------------------------------------------------------------------
+def transcribe_with_diarize(audio_path: str, cfg: dict) -> list[Segment]:
+    """whisperX で文字起こし + 話者分離を行う。HuggingFace token が必要。"""
+    try:
+        import whisperx
+    except ImportError:
+        print(
+            "[diarize] whisperx が未インストールです。\n"
+            "  pip install whisperx",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    try:
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        device = "cpu"
+    compute_type = "float16" if device == "cuda" else "int8"
+
+    model_size = cfg["whisper"]["model"]
+    language = cfg["whisper"]["language"]
+    hf_token = cfg["diarize"]["hf_token"]
+
+    if not hf_token:
+        print(
+            "[diarize] config.yaml の diarize.hf_token に HuggingFace アクセストークンを設定してください。\n"
+            "  取得先: https://huggingface.co/settings/tokens\n"
+            "  また pyannote/speaker-diarization-3.1 の利用規約への同意も必要です。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    print(f"[whisperX] モデル読み込み中: {model_size} (device={device})")
+    model = whisperx.load_model(model_size, device, compute_type=compute_type, language=language)
+
+    print("[whisperX] 文字起こし中...")
+    audio = whisperx.load_audio(audio_path)
+    result = model.transcribe(audio, language=language)
+
+    print("[whisperX] アライメント中...")
+    model_a, metadata = whisperx.load_align_model(language_code=language, device=device)
+    result = whisperx.align(result["segments"], model_a, metadata, audio, device=device)
+
+    print("[whisperX] 話者分離中...")
+    diarize_model = whisperx.DiarizationPipeline(use_auth_token=hf_token, device=device)
+    diarize_segments = diarize_model(audio)
+    result = whisperx.assign_word_speakers(diarize_segments, result)
+
+    segments = [
+        Segment(
+            start=s["start"],
+            end=s["end"],
+            text=s.get("text", ""),
+            speaker=s.get("speaker", "SPEAKER_00"),
+        )
+        for s in result["segments"]
+    ]
+    print(f"[whisperX] 完了。セグメント数: {len(segments)}")
+    return segments
+
+
+# ----------------------------------------------------------------------
+# 4. テロップ整形(長文の自動改行)
 # ----------------------------------------------------------------------
 def split_long_line(text: str, max_chars: int = 20) -> str:
     """日本語テロップ向けに、句読点や区切りの良いところで改行を入れる"""
@@ -80,7 +248,7 @@ def split_long_line(text: str, max_chars: int = 20) -> str:
 
 
 # ----------------------------------------------------------------------
-# 3. ASS字幕生成
+# 5. ASS字幕生成
 # ----------------------------------------------------------------------
 def seconds_to_ass_time(sec: float) -> str:
     h = int(sec // 3600)
@@ -89,39 +257,75 @@ def seconds_to_ass_time(sec: float) -> str:
     return f"{h:01d}:{m:02d}:{s:05.2f}"
 
 
-# スタイルはここで自由に調整してください
-#   Fontsize / PrimaryColour(文字色) / OutlineColour(縁取り) / BackColour(背景ボックス)
-#   Alignment: 2=下中央, 8=上中央, 5=中央
-ASS_HEADER = """[Script Info]
-Title: Auto Telop
-ScriptType: v4.00+
-PlayResX: 1920
-PlayResY: 1080
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Telop,Noto Sans JP,64,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,4,0,2,40,40,60,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
+def _make_style_line(name: str, s: dict, primary_color: str) -> str:
+    bold = "1" if s.get("bold", True) else "0"
+    return (
+        f"Style: {name},{s['font']},{s['font_size']},"
+        f"{primary_color},&H000000FF,"
+        f"{s['outline_color']},{s['back_color']},"
+        f"{bold},0,0,0,100,100,0,0,"
+        f"{s['border_style']},{s['outline_width']},0,"
+        f"{s['alignment']},40,40,{s['margin_v']},1"
+    )
 
 
-def build_ass(segments, max_chars: int = 20) -> str:
-    lines = [ASS_HEADER]
+def build_ass_header(cfg: dict, speakers: list[str]) -> str:
+    s = cfg["style"]
+    res = s["resolution"]
+    lines = [
+        "[Script Info]",
+        "Title: Auto Telop",
+        "ScriptType: v4.00+",
+        f"PlayResX: {res['width']}",
+        f"PlayResY: {res['height']}",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    ]
+
+    if speakers:
+        # 話者ごとに色違いのスタイルを生成
+        speaker_colors = cfg["diarize"]["speaker_colors"]
+        for sp in speakers:
+            color = speaker_colors.get(sp, speaker_colors.get("default", "&H00FFFFFF"))
+            lines.append(_make_style_line(sp, s, color))
+    else:
+        lines.append(_make_style_line("Telop", s, s["primary_color"]))
+
+    lines += [
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_ass(segments: list[Segment], cfg: dict, corrections: dict[str, str]) -> str:
+    max_chars = cfg["whisper"]["max_chars"]
+    fade_ms = cfg["style"]["fade_ms"]
+    fade_tag = f"{{\\fad({fade_ms},{fade_ms})}}" if fade_ms > 0 else ""
+
+    speakers = sorted({s.speaker for s in segments if s.speaker})
+    header = build_ass_header(cfg, speakers)
+
+    lines = [header]
     for seg in segments:
-        text = seg.text.strip().replace("\n", "")
+        text = correct_text(seg.text.strip().replace("\n", ""), corrections)
         if not text:
             continue
         wrapped = split_long_line(text, max_chars).replace("\n", "\\N")
+        style = seg.speaker if seg.speaker else "Telop"
         start = seconds_to_ass_time(seg.start)
         end = seconds_to_ass_time(seg.end)
-        lines.append(f"Dialogue: 0,{start},{end},Telop,,0,0,0,,{wrapped}")
+        lines.append(f"Dialogue: 0,{start},{end},{style},,0,0,0,,{fade_tag}{wrapped}")
     return "\n".join(lines)
 
 
 # ----------------------------------------------------------------------
-# 4. 音声と動画の自動同期(オプション)
+# 6. 音声と動画の自動同期(オプション)
 # ----------------------------------------------------------------------
 def find_offset(video_path: str, audio_path: str, sr: int = 16000, max_sec: int = 60) -> float:
     """
@@ -154,25 +358,25 @@ def find_offset(video_path: str, audio_path: str, sr: int = 16000, max_sec: int 
 
         _, a = wavfile.read(tmp_video_audio)  # 動画側(基準)
         _, b = wavfile.read(tmp_audio)        # 音声ファイル側(ずらす対象)
-        a = a.astype(np.float32)
-        b = b.astype(np.float32)
+        a = a.astype(float)
+        b = b.astype(float)
 
         corr = correlate(b, a, mode="full")
         lag = corr.argmax() - (len(a) - 1)
-        offset = lag / sr
-        return offset
+        return lag / sr
 
 
 # ----------------------------------------------------------------------
-# 5. ffmpegで合成
+# 7. ffmpegで合成
 # ----------------------------------------------------------------------
 def mux_with_ffmpeg(video_path: str, audio_path: str, ass_path: str,
-                     output_path: str, offset: float = 0.0):
+                    output_path: str, offset: float, cfg: dict):
     """
     video_path: 映像(この動画自体の音声は使わず、字幕だけ焼き込む)
     audio_path: 正式に使う音声(ラジオ音源)
     offset: audio_path を何秒ずらして合わせるか(正=音声を遅らせる)
     """
+    enc = cfg["encode"]
     ass_escaped = str(ass_path).replace("\\", "/").replace(":", "\\:")
 
     cmd = ["ffmpeg", "-y", "-i", str(video_path)]
@@ -188,8 +392,8 @@ def mux_with_ffmpeg(video_path: str, audio_path: str, ass_path: str,
     cmd += [
         "-filter_complex", f"[0:v]ass='{ass_escaped}'[v]",
         "-map", "[v]", "-map", "1:a",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:v", "libx264", "-preset", enc["preset"], "-crf", str(enc["crf"]),
+        "-c:a", "aac", "-b:a", enc["audio_bitrate"],
         "-shortest",
         str(output_path),
     ]
@@ -206,14 +410,28 @@ def main():
     parser.add_argument("--video", required=True, help="映像ファイル(mp4等)")
     parser.add_argument("--output", required=True, help="出力先mp4パス")
     parser.add_argument("--offset", type=float, default=0.0,
-                         help="音声を動画に対して何秒ずらすか(--autosyncを使わない場合に手動指定)")
+                        help="音声を動画に対して何秒ずらすか(正=音声を遅らせる)")
     parser.add_argument("--autosync", action="store_true",
-                         help="動画の内蔵音声を使って自動でオフセットを検出する")
-    parser.add_argument("--model", default="large-v3",
-                         help="whisperモデルサイズ (tiny/base/small/medium/large-v3 など)")
-    parser.add_argument("--max-chars", type=int, default=20,
-                         help="テロップ1行あたりの目安文字数")
+                        help="動画の内蔵音声を使って自動でオフセットを検出する")
+    parser.add_argument("--diarize", action="store_true",
+                        help="話者分離を有効化(whisperX + HuggingFace token が必要)")
+    parser.add_argument("--model", default=None,
+                        help="whisperモデルサイズ (config.yaml の値を上書き)")
+    parser.add_argument("--max-chars", type=int, default=None,
+                        help="テロップ1行あたりの目安文字数 (config.yaml の値を上書き)")
+    parser.add_argument("--config", default=None,
+                        help="設定ファイルのパス (デフォルト: config.yaml)")
+    parser.add_argument("--wordlist", default=None,
+                        help="誤字補正辞書CSVのパス (デフォルト: wordlist.csv)")
     args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    if args.model:
+        cfg["whisper"]["model"] = args.model
+    if args.max_chars:
+        cfg["whisper"]["max_chars"] = args.max_chars
+
+    corrections = load_wordlist(args.wordlist)
 
     offset = args.offset
     if args.autosync:
@@ -226,16 +444,19 @@ def main():
             print("[sync] --offset を手動で指定して再実行してください。", file=sys.stderr)
             sys.exit(1)
 
-    segments = transcribe(args.audio, model_size=args.model)
+    if args.diarize:
+        segments = transcribe_with_diarize(args.audio, cfg)
+    else:
+        segments = transcribe(args.audio, cfg)
 
     print("[ass] 字幕ファイル生成中...")
-    ass_content = build_ass(segments, max_chars=args.max_chars)
+    ass_content = build_ass(segments, cfg, corrections)
     ass_path = Path(args.output).with_suffix(".ass")
     ass_path.write_text(ass_content, encoding="utf-8")
     print(f"[ass] 出力: {ass_path}")
 
     print("[ffmpeg] 動画に合成中...")
-    mux_with_ffmpeg(args.video, args.audio, str(ass_path), args.output, offset=offset)
+    mux_with_ffmpeg(args.video, args.audio, str(ass_path), args.output, offset, cfg)
     print(f"[done] 完成: {args.output}")
 
 

@@ -1,0 +1,50 @@
+# auto_telop 設定ファイル
+# このファイルを config.yaml にコピーして編集してください
+# cp config.example.yaml config.yaml
+
+# ── whisper 設定 ──────────────────────────────────────────
+whisper:
+  model: large-v3        # tiny / base / small / medium / large-v3
+                         # テスト時は medium 推奨(速いが精度は落ちる)
+  language: ja
+  max_chars: 20          # テロップ1行の目安文字数
+
+# ── テロップスタイル ──────────────────────────────────────
+style:
+  resolution:
+    width: 1920
+    height: 1080
+
+  font: "Noto Sans JP"
+  font_size: 64
+
+  # 色は ASS 形式 &HAABBGGRR (16進数、アルファ値 00=不透明 FF=透明)
+  primary_color: "&H00FFFFFF"   # 文字色: 白
+  outline_color: "&H00000000"   # 縁取り: 黒
+  back_color: "&H64000000"      # 背景ボックス: 半透明黒
+
+  bold: true
+  border_style: 1               # 1=縁取り+背景ボックス / 3=背景ボックスのみ
+  outline_width: 4
+  alignment: 2                  # 2=下中央 / 8=上中央 / 5=画面中央
+  margin_v: 60
+
+  fade_ms: 150                  # フェードイン/アウト (ミリ秒)。0 で無効
+
+# ── 話者分離 (--diarize 使用時) ──────────────────────────
+diarize:
+  hf_token: ""                  # HuggingFace アクセストークン
+                                # https://huggingface.co/settings/tokens
+                                # pyannote/speaker-diarization-3.1 の利用規約同意も必要
+
+  speaker_colors:               # 話者ごとのテロップ色 (ASS形式)
+    SPEAKER_00: "&H00FFFFFF"    # 白
+    SPEAKER_01: "&H0000FFFF"    # 黄
+    SPEAKER_02: "&H00FF00FF"    # マゼンタ
+    default:    "&H00FFFFFF"    # 未分類の話者
+
+# ── ffmpeg エンコード設定 ─────────────────────────────────
+encode:
+  preset: medium                # ultrafast / fast / medium / slow / veryslow
+  crf: 20                       # 映像品質 (0-51、低いほど高品質・ファイルサイズ大)
+  audio_bitrate: "192k"

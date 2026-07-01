@@ -1,3 +1,7 @@
 faster-whisper
 scipy
 numpy
+pyyaml
+
+# 話者分離を使う場合のみ
+# pip install whisperx

@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 作業ファイル
+*.wav
+*.mp3
+*.mp4
+*.ass
+*.log
+
+# OS
+.DS_Store

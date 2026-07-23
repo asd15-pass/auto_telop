@@ -3,12 +3,14 @@
 web_ui.py — auto_telop のローカルWebUI
 
 起動:
-  .venv/bin/uvicorn web_ui:app --reload --port 8765
+  .venv/bin/uvicorn web_ui:app --reload --port 8765 --host 127.0.0.1
 """
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -234,21 +236,21 @@ HTML = """<!DOCTYPE html>
         <div class="field">
           <label>Whisperモデル</label>
           <select name="model" id="model">
-            <option value="">config.yaml の設定を使う</option>
+            <option value="" selected>config.yaml の設定を使う</option>
             <option value="tiny">tiny（高速・低精度）</option>
             <option value="base">base</option>
             <option value="small">small</option>
-            <option value="medium" selected>medium</option>
+            <option value="medium">medium</option>
             <option value="large-v3">large-v3（高精度・低速）</option>
           </select>
         </div>
         <div class="field">
-          <label>オフセット（秒）</label>
-          <input type="number" name="offset" id="offset" value="0" step="0.1" placeholder="0.0">
+          <label>オフセット（秒・空欄で自動同期）</label>
+          <input type="number" name="offset" id="offset" step="0.1" placeholder="空欄=自動同期">
         </div>
         <div class="field full-col">
           <label>initial-prompt（番組名・人名・専門用語を入れると精度が上がる）</label>
-          <textarea name="initial_prompt" id="initial-prompt" placeholder="例: アルテルナ、山田良人、島田泰雅、マーケティング"></textarea>
+          <textarea name="initial_prompt" id="initial-prompt" placeholder="例: 番組名、出演者名、専門用語（精度向上に有効）"></textarea>
         </div>
         <div class="toggle-row">
           <input type="checkbox" name="no_burn" id="no-burn" value="true">
@@ -256,7 +258,7 @@ HTML = """<!DOCTYPE html>
         </div>
         <div class="toggle-row" style="opacity:0.5; pointer-events:none;">
           <input type="checkbox" id="autosync-info" checked disabled>
-          <label>自動同期: 常に有効（動画内蔵音声と相互相関で自動補正）</label>
+          <label>自動同期（オフセット空欄時に有効）</label>
         </div>
       </div>
     </div>
@@ -303,11 +305,6 @@ function bindDropzone(dzId, inputId, nameId) {
 }
 bindDropzone('dz-audio', 'audio-input', 'audio-name');
 bindDropzone('dz-video', 'video-input', 'video-name');
-
-// autosync と offset の連動
-document.getElementById('autosync').addEventListener('change', function() {
-  document.getElementById('offset').disabled = this.checked;
-});
 
 form.addEventListener('submit', async e => {
   e.preventDefault();
@@ -398,11 +395,17 @@ async def run_job(
     audio: UploadFile = File(...),
     video: UploadFile = File(...),
     no_burn: str = Form("false"),
-    autosync: str = Form("false"),
-    offset: float = Form(0.0),
+    offset: str = Form(""),
     model: str = Form(""),
     initial_prompt: str = Form(""),
 ):
+    # GC: 1時間以上前のジョブのtmpdirを削除
+    now = time.time()
+    for jid, job in list(jobs.items()):
+        if now - job.get("created_at", now) > 3600:
+            shutil.rmtree(job["tmpdir"], ignore_errors=True)
+            jobs.pop(jid, None)
+
     job_id = str(uuid.uuid4())[:8]
     tmpdir = tempfile.mkdtemp(prefix=f"auto_telop_{job_id}_")
 
@@ -421,10 +424,8 @@ async def run_job(
     ]
     if no_burn == "true":
         cmd.append("--no-burn")
-    if autosync == "true":
-        cmd.append("--autosync")
-    elif offset:
-        cmd += ["--offset", str(offset)]
+    if offset.strip():
+        cmd += ["--offset", offset.strip()]
     if model:
         cmd += ["--model", model]
     if initial_prompt:
@@ -443,6 +444,7 @@ async def run_job(
         "process": process,
         "tmpdir": tmpdir,
         "output_path": str(output_path),
+        "created_at": now,
     }
 
     return {"job_id": job_id}

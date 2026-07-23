@@ -19,11 +19,13 @@ batch.py — 複数回分のラジオ収録をまとめて自動テロップ処�
   - audio: ep01_radio.wav
     video: ep01_cam.mp4
     output: out/ep01.mp4
-    offset: 1.3        # 任意。省略時は 0.0
+    # offset: 省略 → 動画内蔵音声との相互相関で自動同期
+    # offset: 0    → オフセット補正なし（動画に内蔵音声がない場合）
+    # offset: 1.3  → 手動指定（秒）
   - audio: ep02_radio.wav
     video: ep02_cam.mp4
     output: out/ep02.mp4
-    autosync: true     # 任意。動画に内蔵音声がある場合のみ有効
+    no_burn: true    # 任意。字幕を焼かずSRT/ASSのみ出力（Filmora向け）
 """
 
 import argparse
@@ -64,10 +66,15 @@ def run_pair(pair: dict, common_args: list[str]) -> bool:
         "--output", pair["output"],
     ] + common_args
 
-    if pair.get("autosync"):
-        cmd.append("--autosync")
-    elif "offset" in pair:
+    # offset キーが存在する場合のみ --offset を渡す
+    # 省略 → auto_telop.py が自動同期を実行
+    # 0    → オフセットなし
+    # 数値  → 手動指定
+    if "offset" in pair:
         cmd += ["--offset", str(pair["offset"])]
+
+    if pair.get("no_burn"):
+        cmd.append("--no-burn")
 
     print(f"\n{'='*60}")
     print(f"[batch] 処理開始: {Path(pair['audio']).name}")
@@ -85,6 +92,8 @@ def main():
     parser.add_argument("--config", default=None, help="設定ファイルのパス")
     parser.add_argument("--wordlist", default=None, help="誤字補正辞書CSVのパス")
     parser.add_argument("--model", default=None, help="whisperモデルサイズ")
+    parser.add_argument("--initial-prompt", default=None, help="Whisper へのヒントテキスト（全エピソード共通）")
+    parser.add_argument("--no-burn", action="store_true", help="字幕を焼かずクリーン動画+SRT/ASSを出力（全エピソード共通）")
     parser.add_argument("--diarize", action="store_true", help="話者分離を有効化")
     args = parser.parse_args()
 
@@ -110,6 +119,10 @@ def main():
         common_args += ["--wordlist", args.wordlist]
     if args.model:
         common_args += ["--model", args.model]
+    if args.initial_prompt:
+        common_args += ["--initial-prompt", args.initial_prompt]
+    if args.no_burn:
+        common_args.append("--no-burn")
     if args.diarize:
         common_args.append("--diarize")
 

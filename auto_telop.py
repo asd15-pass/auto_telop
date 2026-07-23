@@ -59,6 +59,9 @@ _DEFAULT_CONFIG: dict = {
         "model": "large-v3",
         "language": "ja",
         "max_chars": 20,
+        "condition_on_previous_text": False,
+        "initial_prompt": "",
+        "hotwords": "",
     },
     "style": {
         "resolution": {"width": 1920, "height": 1080},
@@ -118,21 +121,22 @@ def load_config(config_path: str | None = None) -> dict:
 # ----------------------------------------------------------------------
 # 2. 誤字補正辞書
 # ----------------------------------------------------------------------
-def load_wordlist(wordlist_path: str | None = None) -> dict[str, str]:
+def load_wordlist(wordlist_path: str | None = None) -> list[tuple[str, str]]:
     path = Path(wordlist_path) if wordlist_path else Path("wordlist.csv")
     if not path.exists():
-        return {}
-    corrections: dict[str, str] = {}
+        return []
+    corrections: list[tuple[str, str]] = []
     with path.open(encoding="utf-8", newline="") as f:
         for row in csv.reader(f):
             if len(row) >= 2 and not row[0].startswith("#"):
-                corrections[row[0].strip()] = row[1].strip()
+                corrections.append((row[0].strip(), row[1].strip()))
+    corrections.sort(key=lambda x: len(x[0]), reverse=True)
     print(f"[wordlist] {len(corrections)} 件の補正ルールを読み込みました")
     return corrections
 
 
-def correct_text(text: str, corrections: dict[str, str]) -> str:
-    for wrong, right in corrections.items():
+def correct_text(text: str, corrections: list[tuple[str, str]]) -> str:
+    for wrong, right in corrections:
         text = text.replace(wrong, right)
     return text
 
@@ -151,12 +155,19 @@ def transcribe(audio_path: str, cfg: dict, initial_prompt: str | None = None) ->
     temperature = wcfg.get("temperature", 0)
     repetition_penalty = float(wcfg.get("repetition_penalty", 1.0))
     vad_min_silence_ms = int(wcfg.get("vad_min_silence_ms", 400))
+    condition_on_previous_text = bool(wcfg.get("condition_on_previous_text", False))
+    # CLI --initial-prompt が指定されていればそちらを優先、なければ config の値を使う
+    if initial_prompt is None:
+        initial_prompt = wcfg.get("initial_prompt") or None
+    hotwords = wcfg.get("hotwords") or None
 
     print(f"[whisper] モデル読み込み中: {model_size} (beam={beam_size})")
     model = WhisperModel(model_size, device="auto", compute_type="auto")
 
     if initial_prompt:
         print(f"[whisper] initial_prompt 使用 ({len(initial_prompt)} 文字)")
+    if hotwords:
+        print(f"[whisper] hotwords 使用: {hotwords}")
 
     print("[whisper] 文字起こし中(音声の長さによって数分かかります)...")
     raw_segments, info = model.transcribe(
@@ -168,8 +179,9 @@ def transcribe(audio_path: str, cfg: dict, initial_prompt: str | None = None) ->
         word_timestamps=True,
         vad_filter=True,
         vad_parameters=dict(min_silence_duration_ms=vad_min_silence_ms),
-        condition_on_previous_text=True,
+        condition_on_previous_text=condition_on_previous_text,
         initial_prompt=initial_prompt,
+        hotwords=hotwords,
     )
     segments = [Segment(start=s.start, end=s.end, text=s.text) for s in raw_segments]
     print(f"[whisper] 完了。検出言語: {info.language} / セグメント数: {len(segments)}")
@@ -318,7 +330,7 @@ def build_ass_header(cfg: dict, speakers: list[str]) -> str:
     return "\n".join(lines)
 
 
-def build_ass(segments: list[Segment], cfg: dict, corrections: dict[str, str], time_offset: float = 0.0) -> str:
+def build_ass(segments: list[Segment], cfg: dict, corrections: list[tuple[str, str]], time_offset: float = 0.0) -> str:
     max_chars = cfg["whisper"]["max_chars"]
     fade_ms = cfg["style"]["fade_ms"]
     fade_tag = f"{{\\fad({fade_ms},{fade_ms})}}" if fade_ms > 0 else ""
@@ -392,7 +404,7 @@ def seconds_to_srt_time(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def build_srt(segments: list[Segment], cfg: dict, corrections: dict[str, str], time_offset: float = 0.0) -> str:
+def build_srt(segments: list[Segment], cfg: dict, corrections: list[tuple[str, str]], time_offset: float = 0.0) -> str:
     """Filmora等の編集ソフトにインポートできるSRT形式の字幕を生成する"""
     max_chars = cfg["whisper"]["max_chars"]
     lines = []

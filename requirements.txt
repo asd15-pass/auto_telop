@@ -3,5 +3,10 @@ scipy
 numpy
 pyyaml
 
+# WebUI
+fastapi
+uvicorn[standard]
+python-multipart
+
 # 話者分離を使う場合のみ
 # pip install whisperx

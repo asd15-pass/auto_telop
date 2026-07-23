@@ -8,6 +8,24 @@ whisper:
                          # テスト時は medium 推奨(速いが精度は落ちる)
   language: ja
   max_chars: 20          # テロップ1行の目安文字数
+  beam_size: 5           # 探索幅（高いほど精度向上・低速）。デフォルト5
+  temperature: 0         # 決定論的出力（0=最安定）
+  repetition_penalty: 1.0  # 繰り返し誤認識抑制。1.0=無効、1.1推奨
+
+  condition_on_previous_text: false
+                         # true にすると前の発話を文脈として使うが
+                         # 一度誤認識すると連鎖するため false 推奨
+
+  initial_prompt: ""     # Whisper への文脈ヒント。番組名・人名・専門用語を
+                         # 含む文章を入れると固有名詞の精度が上がる
+                         # 例: "アルテルナ。出演: 山田良人、島田泰雅。"
+                         # CLI --initial-prompt で上書き可能
+
+  hotwords: ""           # スペース区切りのホットワード（faster-whisper独自機能）
+                         # 例: "アルテルナ マーケティング"
+                         # initial_prompt と併用可能
+
+  vad_min_silence_ms: 400  # 無音判定の最小時間(ms)
 
 # ── テロップスタイル ──────────────────────────────────────
 style:

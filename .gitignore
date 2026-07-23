@@ -1,3 +1,4 @@
+# Python
 .venv/
 __pycache__/
 *.pyc
@@ -5,4 +6,27 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+
+# macOS
 .DS_Store
+
+# 設定（シークレットを含む可能性があるため非追跡）
+config.yaml
+wordlist.csv
+
+# メディアファイル（サイズが大きく追跡不要）
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.mp4
+*.mov
+*.m4v
+*.avi
+*.mkv
+
+# 出力ファイル
+*.ass
+*.srt
+*.log

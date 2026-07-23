@@ -1,21 +1,8 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
 .venv/
-venv/
-env/
-
-# 作業ファイル
-*.wav
-*.mp3
-*.mp4
-*.ass
-*.log
-
-# 設定・秘匿ファイル (example ファイルのみコミット対象)
-config.yaml
-wordlist.csv
-
-# OS
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
 .DS_Store

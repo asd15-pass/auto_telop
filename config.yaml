@@ -1,0 +1,29 @@
+whisper:
+  model: large-v3        # 最高精度（medium比+5%）
+  language: ja
+  max_chars: 16          # 縦動画は横幅が狭いので短めに
+  beam_size: 10          # 探索幅を広げて精度向上（デフォルト5）
+  temperature: 0         # 決定論的出力（0=最も安定、誤認識が減る）
+  repetition_penalty: 1.1  # 同じフレーズの繰り返し誤認識を抑制
+  vad_min_silence_ms: 500  # 無音判定の最小時間(ms)
+
+style:
+  resolution:
+    width: 1080
+    height: 1920
+  font: "Toppan Bunkyu Gothic"
+  font_size: 72
+  primary_color: "&H00FFFFFF"   # 白テキスト
+  outline_color: "&H00000000"
+  back_color: "&H00000000"      # 背景なし（透明）
+  bold: true
+  border_style: 1
+  outline_width: 0              # 黒枠なし
+  alignment: 2
+  margin_v: 80
+  fade_ms: 120
+
+encode:
+  preset: medium
+  crf: 20
+  audio_bitrate: "192k"

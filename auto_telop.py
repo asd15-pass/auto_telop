@@ -8,7 +8,7 @@ auto_telop.py
 1. 音声を faster-whisper (または --diarize 時は whisperX) で文字起こし
 2. テロップ用に長い文を自動改行
 3. wordlist.csv の誤字補正辞書を適用
-4. ASS字幕ファイルを生成(スタイルは config.yaml で調整可)
+4. ASS字幕ファイル + SRTファイルを生成(スタイルは config.yaml で調整可)
 5. (任意) 動画の内蔵マイク音と音声ファイルを相互相関で自動同期
 6. ffmpeg で 映像 + 正式音声 + 字幕 を合成して1本のmp4に書き出す
 
@@ -17,6 +17,8 @@ auto_telop.py
   python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 --autosync
   python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 --diarize
   python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 --model medium
+  python auto_telop.py --audio radio.wav --video cam.mp4 --output out.mp4 --no-burn
+    (Filmora等での微修正用: 字幕を焼かずにクリーン動画 + SRT/ASSを出力)
 
 オフセット符号の規約:
   正 = 音声を遅らせる (音声が映像より先に始まっている)
@@ -138,23 +140,36 @@ def correct_text(text: str, corrections: dict[str, str]) -> str:
 # ----------------------------------------------------------------------
 # 3. 文字起こし (faster-whisper)
 # ----------------------------------------------------------------------
-def transcribe(audio_path: str, cfg: dict) -> list[Segment]:
+def transcribe(audio_path: str, cfg: dict, initial_prompt: str | None = None) -> list[Segment]:
     """faster-whisper で音声を文字起こしし、セグメント一覧を返す"""
     from faster_whisper import WhisperModel
 
-    model_size = cfg["whisper"]["model"]
-    language = cfg["whisper"]["language"]
+    wcfg = cfg["whisper"]
+    model_size = wcfg["model"]
+    language = wcfg["language"]
+    beam_size = int(wcfg.get("beam_size", 5))
+    temperature = wcfg.get("temperature", 0)
+    repetition_penalty = float(wcfg.get("repetition_penalty", 1.0))
+    vad_min_silence_ms = int(wcfg.get("vad_min_silence_ms", 400))
 
-    print(f"[whisper] モデル読み込み中: {model_size}")
+    print(f"[whisper] モデル読み込み中: {model_size} (beam={beam_size})")
     model = WhisperModel(model_size, device="auto", compute_type="auto")
+
+    if initial_prompt:
+        print(f"[whisper] initial_prompt 使用 ({len(initial_prompt)} 文字)")
 
     print("[whisper] 文字起こし中(音声の長さによって数分かかります)...")
     raw_segments, info = model.transcribe(
         audio_path,
         language=language,
+        beam_size=beam_size,
+        temperature=temperature,
+        repetition_penalty=repetition_penalty,
         word_timestamps=True,
         vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=400),
+        vad_parameters=dict(min_silence_duration_ms=vad_min_silence_ms),
+        condition_on_previous_text=True,
+        initial_prompt=initial_prompt,
     )
     segments = [Segment(start=s.start, end=s.end, text=s.text) for s in raw_segments]
     print(f"[whisper] 完了。検出言語: {info.language} / セグメント数: {len(segments)}")
@@ -303,7 +318,7 @@ def build_ass_header(cfg: dict, speakers: list[str]) -> str:
     return "\n".join(lines)
 
 
-def build_ass(segments: list[Segment], cfg: dict, corrections: dict[str, str]) -> str:
+def build_ass(segments: list[Segment], cfg: dict, corrections: dict[str, str], time_offset: float = 0.0) -> str:
     max_chars = cfg["whisper"]["max_chars"]
     fade_ms = cfg["style"]["fade_ms"]
     fade_tag = f"{{\\fad({fade_ms},{fade_ms})}}" if fade_ms > 0 else ""
@@ -318,8 +333,8 @@ def build_ass(segments: list[Segment], cfg: dict, corrections: dict[str, str]) -
             continue
         wrapped = split_long_line(text, max_chars).replace("\n", "\\N")
         style = seg.speaker if seg.speaker else "Telop"
-        start = seconds_to_ass_time(seg.start)
-        end = seconds_to_ass_time(seg.end)
+        start = seconds_to_ass_time(max(0.0, seg.start + time_offset))
+        end = seconds_to_ass_time(max(0.0, seg.end + time_offset))
         lines.append(f"Dialogue: 0,{start},{end},{style},,0,0,0,,{fade_tag}{wrapped}")
     return "\n".join(lines)
 
@@ -367,6 +382,34 @@ def find_offset(video_path: str, audio_path: str, sr: int = 16000, max_sec: int 
 
 
 # ----------------------------------------------------------------------
+# 5b. SRT字幕生成 (Filmora等の編集ソフト向け)
+# ----------------------------------------------------------------------
+def seconds_to_srt_time(sec: float) -> str:
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = int(sec % 60)
+    ms = int(round((sec % 1) * 1000))
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def build_srt(segments: list[Segment], cfg: dict, corrections: dict[str, str], time_offset: float = 0.0) -> str:
+    """Filmora等の編集ソフトにインポートできるSRT形式の字幕を生成する"""
+    max_chars = cfg["whisper"]["max_chars"]
+    lines = []
+    idx = 1
+    for seg in segments:
+        text = correct_text(seg.text.strip().replace("\n", ""), corrections)
+        if not text:
+            continue
+        wrapped = split_long_line(text, max_chars)
+        start = seconds_to_srt_time(max(0.0, seg.start + time_offset))
+        end = seconds_to_srt_time(max(0.0, seg.end + time_offset))
+        lines.append(f"{idx}\n{start} --> {end}\n{wrapped}\n")
+        idx += 1
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------
 # 7. ffmpegで合成
 # ----------------------------------------------------------------------
 def mux_with_ffmpeg(video_path: str, audio_path: str, ass_path: str,
@@ -384,13 +427,12 @@ def mux_with_ffmpeg(video_path: str, audio_path: str, ass_path: str,
     if offset > 0:
         cmd += ["-itsoffset", str(offset), "-i", str(audio_path)]
     elif offset < 0:
-        # 音声を早めたい場合は音声側の頭をトリムする
         cmd += ["-ss", str(-offset), "-i", str(audio_path)]
     else:
         cmd += ["-i", str(audio_path)]
 
     cmd += [
-        "-filter_complex", f"[0:v]ass='{ass_escaped}'[v]",
+        "-filter_complex", f"[0:v]format=yuv420p,ass={ass_escaped}[v]",
         "-map", "[v]", "-map", "1:a",
         "-c:v", "libx264", "-preset", enc["preset"], "-crf", str(enc["crf"]),
         "-c:a", "aac", "-b:a", enc["audio_bitrate"],
@@ -398,6 +440,37 @@ def mux_with_ffmpeg(video_path: str, audio_path: str, ass_path: str,
         str(output_path),
     ]
     print("[ffmpeg] 合成コマンド:", " ".join(cmd))
+    subprocess.run(cmd, check=True)
+
+
+def mux_clean_with_ffmpeg(video_path: str, audio_path: str,
+                           output_path: str, offset: float, cfg: dict):
+    """
+    --no-burn 用: 字幕を焼き込まずに映像+音声だけを合成する。
+    Filmora 等の編集ソフトで SRT を読み込んで微修正する用途向け。
+    動画の内蔵音声(0:a)もトラック2として保持し、ラジオ音声(1:a)をトラック1とする。
+    """
+    enc = cfg["encode"]
+    cmd = ["ffmpeg", "-y", "-i", str(video_path)]
+
+    if offset > 0:
+        cmd += ["-itsoffset", str(offset), "-i", str(audio_path)]
+    elif offset < 0:
+        cmd += ["-ss", str(-offset), "-i", str(audio_path)]
+    else:
+        cmd += ["-i", str(audio_path)]
+
+    cmd += [
+        "-map", "0:v",
+        "-map", "1:a",       # ラジオ音声 → トラック1(メイン)
+        "-map", "0:a?",      # 動画内蔵音声 → トラック2(任意、なければスキップ)
+        "-c:v", "libx264", "-preset", enc["preset"], "-crf", str(enc["crf"]),
+        "-pix_fmt", "yuv420p",  # 10bit HDR → 8bit SDR変換（QuickTime/Filmora互換）
+        "-c:a", "aac", "-b:a", enc["audio_bitrate"],
+        "-shortest",
+        str(output_path),
+    ]
+    print("[ffmpeg] クリーン合成コマンド:", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
 
@@ -409,10 +482,10 @@ def main():
     parser.add_argument("--audio", required=True, help="ラジオ音声ファイル(wav/mp3等)")
     parser.add_argument("--video", required=True, help="映像ファイル(mp4等)")
     parser.add_argument("--output", required=True, help="出力先mp4パス")
-    parser.add_argument("--offset", type=float, default=0.0,
-                        help="音声を動画に対して何秒ずらすか(正=音声を遅らせる)")
+    parser.add_argument("--offset", type=float, default=None,
+                        help="音声を動画に対して何秒ずらすか。省略時は動画内蔵音声との相互相関で自動検出する")
     parser.add_argument("--autosync", action="store_true",
-                        help="動画の内蔵音声を使って自動でオフセットを検出する")
+                        help="(後方互換) 自動同期を明示的に有効化。--offset 未指定時はデフォルトで有効")
     parser.add_argument("--diarize", action="store_true",
                         help="話者分離を有効化(whisperX + HuggingFace token が必要)")
     parser.add_argument("--model", default=None,
@@ -423,6 +496,10 @@ def main():
                         help="設定ファイルのパス (デフォルト: config.yaml)")
     parser.add_argument("--wordlist", default=None,
                         help="誤字補正辞書CSVのパス (デフォルト: wordlist.csv)")
+    parser.add_argument("--initial-prompt", default=None,
+                        help="Whisper へのヒントテキスト。番組名・人名・専門用語を含む文章を渡すと精度が上がる")
+    parser.add_argument("--no-burn", action="store_true",
+                        help="字幕を動画に焼き込まない。クリーン動画+SRT+ASSを出力し、Filmora等で微修正する用途向け")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -433,31 +510,48 @@ def main():
 
     corrections = load_wordlist(args.wordlist)
 
-    offset = args.offset
-    if args.autosync:
-        print("[sync] 自動同期を試みます...")
+    if args.offset is not None:
+        # 手動指定を優先
+        offset = args.offset
+        print(f"[sync] 手動オフセット: {offset:+.2f}秒")
+    else:
+        # --offset 未指定なら常に自動検出
+        print("[sync] 動画内蔵音声との相互相関でオフセットを自動検出中...")
         try:
             offset = find_offset(args.video, args.audio)
             print(f"[sync] 検出オフセット: {offset:+.2f}秒")
         except Exception as e:
             print(f"[sync] 自動同期に失敗しました: {e}", file=sys.stderr)
-            print("[sync] --offset を手動で指定して再実行してください。", file=sys.stderr)
+            print("[sync] 動画に内蔵音声がない可能性があります。--offset 0 を指定して再実行してください。", file=sys.stderr)
             sys.exit(1)
 
     if args.diarize:
         segments = transcribe_with_diarize(args.audio, cfg)
     else:
-        segments = transcribe(args.audio, cfg)
+        segments = transcribe(args.audio, cfg, initial_prompt=args.initial_prompt)
 
-    print("[ass] 字幕ファイル生成中...")
-    ass_content = build_ass(segments, cfg, corrections)
-    ass_path = Path(args.output).with_suffix(".ass")
+    output_path = Path(args.output)
+
+    print("[ass] ASS字幕ファイル生成中...")
+    ass_content = build_ass(segments, cfg, corrections, time_offset=offset)
+    ass_path = output_path.with_suffix(".ass")
     ass_path.write_text(ass_content, encoding="utf-8")
     print(f"[ass] 出力: {ass_path}")
 
+    print("[srt] SRT字幕ファイル生成中...")
+    srt_content = build_srt(segments, cfg, corrections, time_offset=offset)
+    srt_path = output_path.with_suffix(".srt")
+    srt_path.write_text(srt_content, encoding="utf-8")
+    print(f"[srt] 出力: {srt_path}")
+
     print("[ffmpeg] 動画に合成中...")
-    mux_with_ffmpeg(args.video, args.audio, str(ass_path), args.output, offset, cfg)
-    print(f"[done] 完成: {args.output}")
+    if args.no_burn:
+        mux_clean_with_ffmpeg(args.video, args.audio, str(output_path), offset, cfg)
+        print(f"[done] クリーン動画: {output_path}")
+        print(f"[done] Filmora に {output_path} と {srt_path} をインポートしてください")
+    else:
+        mux_with_ffmpeg(args.video, args.audio, str(ass_path), str(output_path), offset, cfg)
+        print(f"[done] 完成: {output_path}")
 
 
 if __name__ == "__main__":

@@ -10,15 +10,34 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi import FastAPI, File, Form, Query, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 app = FastAPI()
 jobs: dict[str, dict] = {}
+
+
+def _drain_process(job_id: str) -> None:
+    """バックグラウンドスレッド: プロセスの stdout を jobs["logs"] に蓄積する。"""
+    job = jobs[job_id]
+    process = job["process"]
+    for line in process.stdout:
+        job["logs"].append(line.rstrip())
+    process.wait()
+    output_path = Path(job["output_path"])
+    files = []
+    for suffix in [".mp4", ".srt", ".ass"]:
+        p = output_path.with_suffix(suffix)
+        if p.exists():
+            files.append({"name": p.name})
+    job["files"] = files
+    job["returncode"] = process.returncode
+    job["done"] = True  # 最後に設定してストリーマーに終了を通知
 
 HERE = Path(__file__).parent
 
@@ -200,6 +219,52 @@ HTML = """<!DOCTYPE html>
   }
   .dl-btn:hover { border-color: var(--accent); color: var(--accent); }
 
+  /* ---- ステッパー ---- */
+  .stepper {
+    display: flex;
+    align-items: center;
+    margin-bottom: 14px;
+  }
+  .step-node {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .step-dot {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--border);
+    border: 2px solid var(--border);
+    transition: background .25s, border-color .25s, box-shadow .25s;
+  }
+  .step-node.active .step-dot {
+    background: var(--accent);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(124,110,244,.2);
+  }
+  .step-node.done .step-dot { background: var(--success); border-color: var(--success); }
+  .step-lbl {
+    font-size: 10px;
+    color: #555;
+    white-space: nowrap;
+    transition: color .25s;
+  }
+  .step-node.active .step-lbl { color: var(--accent); }
+  .step-node.done .step-lbl { color: var(--success); }
+  .step-line {
+    flex: 1;
+    height: 2px;
+    background: var(--border);
+    min-width: 16px;
+    margin-bottom: 19px;
+    transition: background .25s;
+  }
+  .step-line.active { background: var(--accent); }
+  .step-line.done   { background: var(--success); }
+
   #result { display: none; }
 </style>
 </head>
@@ -269,24 +334,84 @@ HTML = """<!DOCTYPE html>
   <!-- 結果 -->
   <div id="result" class="section" style="margin-top:16px;">
     <div id="status-badge" class="status-badge badge-running">実行中...</div>
+
+    <!-- 進捗ステッパー -->
+    <div class="stepper">
+      <div class="step-node" id="sn-0"><div class="step-dot"></div><div class="step-lbl">アップロード</div></div>
+      <div class="step-line" id="sl-0"></div>
+      <div class="step-node" id="sn-1"><div class="step-dot"></div><div class="step-lbl">音声同期</div></div>
+      <div class="step-line" id="sl-1"></div>
+      <div class="step-node" id="sn-2"><div class="step-dot"></div><div class="step-lbl">文字起こし</div></div>
+      <div class="step-line" id="sl-2"></div>
+      <div class="step-node" id="sn-3"><div class="step-dot"></div><div class="step-lbl">字幕生成</div></div>
+      <div class="step-line" id="sl-3"></div>
+      <div class="step-node" id="sn-4"><div class="step-dot"></div><div class="step-lbl">動画合成</div></div>
+    </div>
+
     <div class="log-area" id="log"></div>
     <div class="download-list" id="downloads"></div>
   </div>
 </div>
 
 <script>
-const form = document.getElementById('form');
+const form   = document.getElementById('form');
 const runBtn = document.getElementById('run-btn');
 const result = document.getElementById('result');
-const log = document.getElementById('log');
-const badge = document.getElementById('status-badge');
+const log    = document.getElementById('log');
+const badge  = document.getElementById('status-badge');
 const dlList = document.getElementById('downloads');
 
-// ドロップゾーンのファイル名表示
+// ---- ステッパー ----
+const STEP_PATTERNS = [
+  null,                    // 0: アップロード (手動セット)
+  /^\\[sync\\]/,           // 1: 音声同期
+  /^\\[whisper\\]/,        // 2: 文字起こし
+  /^\\[(ass|srt)\\]/,      // 3: 字幕生成
+  /^\\[ffmpeg\\]/,         // 4: 動画合成
+];
+let currentStep = -1;
+
+function goToStep(n) {
+  if (n <= currentStep) return;
+  for (let i = 0; i < n; i++) {
+    document.getElementById(`sn-${i}`).className = 'step-node done';
+    if (i < 4) document.getElementById(`sl-${i}`).className = 'step-line done';
+  }
+  document.getElementById(`sn-${n}`).className = 'step-node active';
+  if (n < 4) document.getElementById(`sl-${n}`).className = 'step-line active';
+  currentStep = n;
+}
+
+function completeAllSteps() {
+  for (let i = 0; i <= 4; i++) {
+    document.getElementById(`sn-${i}`).className = 'step-node done';
+    if (i < 4) document.getElementById(`sl-${i}`).className = 'step-line done';
+  }
+  currentStep = 4;
+}
+
+function resetSteps() {
+  for (let i = 0; i <= 4; i++) {
+    document.getElementById(`sn-${i}`).className = 'step-node';
+    if (i < 4) document.getElementById(`sl-${i}`).className = 'step-line';
+  }
+  currentStep = -1;
+}
+
+function detectStep(line) {
+  for (let i = STEP_PATTERNS.length - 1; i >= 1; i--) {
+    if (STEP_PATTERNS[i] && STEP_PATTERNS[i].test(line)) {
+      goToStep(i);
+      return;
+    }
+  }
+}
+
+// ---- ドロップゾーン ----
 function bindDropzone(dzId, inputId, nameId) {
-  const input = document.getElementById(inputId);
+  const input  = document.getElementById(inputId);
   const nameEl = document.getElementById(nameId);
-  const dz = document.getElementById(dzId);
+  const dz     = document.getElementById(dzId);
   input.addEventListener('change', () => {
     nameEl.textContent = input.files[0]?.name ?? '';
   });
@@ -306,6 +431,70 @@ function bindDropzone(dzId, inputId, nameId) {
 bindDropzone('dz-audio', 'audio-input', 'audio-name');
 bindDropzone('dz-video', 'video-input', 'video-name');
 
+// ---- SSE 接続管理 ----
+let jobId          = null;
+let logIdx         = 0;      // 次に受信すべきログ行インデックス
+let isDone         = false;
+let reconnectDelay = 1000;
+let reconnectTimer = null;
+let activeES       = null;
+
+function connectSSE() {
+  if (!jobId || isDone) return;
+  if (activeES) { activeES.close(); activeES = null; }
+
+  const es = new EventSource(`/stream/${jobId}?from=${logIdx}`);
+  activeES = es;
+
+  es.onmessage = ev => {
+    reconnectDelay = 1000;  // 成功したらディレイをリセット
+    const data = JSON.parse(ev.data);
+
+    if (data.line !== undefined) {
+      logIdx = data.idx + 1;
+      log.textContent += data.line + '\\n';
+      log.scrollTop = log.scrollHeight;
+      detectStep(data.line);
+    }
+
+    if (data.done) {
+      isDone = true;
+      es.close();
+      activeES = null;
+      runBtn.disabled = false;
+      runBtn.textContent = '実行';
+      if (data.returncode === 0) {
+        completeAllSteps();
+        badge.className = 'status-badge badge-done';
+        badge.textContent = '完了';
+        data.files.forEach(f => {
+          const a = document.createElement('a');
+          a.href = `/download/${jobId}/${f.name}`;
+          a.className = 'dl-btn';
+          a.download = f.name;
+          a.textContent = `⬇ ${f.name}`;
+          dlList.appendChild(a);
+        });
+      } else {
+        badge.className = 'status-badge badge-error';
+        badge.textContent = `エラー (終了コード ${data.returncode})`;
+      }
+    }
+  };
+
+  es.onerror = () => {
+    es.close();
+    activeES = null;
+    if (isDone) return;
+    // 指数バックオフで再接続 (最大 15 秒)
+    reconnectTimer = setTimeout(() => {
+      reconnectDelay = Math.min(reconnectDelay * 1.5, 15000);
+      connectSSE();
+    }, reconnectDelay);
+  };
+}
+
+// ---- フォーム送信 ----
 form.addEventListener('submit', async e => {
   e.preventDefault();
 
@@ -320,7 +509,14 @@ form.addEventListener('submit', async e => {
   fd.append('offset', document.getElementById('offset').value);
   fd.append('initial_prompt', document.getElementById('initial-prompt').value);
   fd.append('no_burn', document.getElementById('no-burn').checked ? 'true' : 'false');
-  // autosync は常に有効（--offset 未指定時に自動発動）
+
+  // 状態リセット
+  jobId = null;
+  logIdx = 0;
+  isDone = false;
+  reconnectDelay = 1000;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (activeES) { activeES.close(); activeES = null; }
 
   runBtn.disabled = true;
   runBtn.textContent = 'アップロード中...';
@@ -329,6 +525,7 @@ form.addEventListener('submit', async e => {
   result.style.display = 'block';
   badge.className = 'status-badge badge-running';
   badge.textContent = '実行中...';
+  resetSteps();
 
   let res;
   try {
@@ -342,42 +539,11 @@ form.addEventListener('submit', async e => {
     return;
   }
 
-  const { job_id } = await res.json();
+  const json = await res.json();
+  jobId = json.job_id;
   runBtn.textContent = '実行中...';
-
-  const es = new EventSource(`/stream/${job_id}`);
-  es.onmessage = ev => {
-    const data = JSON.parse(ev.data);
-    if (data.line !== undefined) {
-      log.textContent += data.line + '\\n';
-      log.scrollTop = log.scrollHeight;
-    }
-    if (data.done) {
-      es.close();
-      runBtn.disabled = false;
-      runBtn.textContent = '実行';
-      if (data.returncode === 0) {
-        badge.className = 'status-badge badge-done';
-        badge.textContent = '完了';
-        data.files.forEach(f => {
-          const a = document.createElement('a');
-          a.href = `/download/${job_id}/${f.name}`;
-          a.className = 'dl-btn';
-          a.download = f.name;
-          a.textContent = `⬇ ${f.name}`;
-          dlList.appendChild(a);
-        });
-      } else {
-        badge.className = 'status-badge badge-error';
-        badge.textContent = `エラー (終了コード ${data.returncode})`;
-      }
-    }
-  };
-  es.onerror = () => {
-    es.close();
-    runBtn.disabled = false;
-    runBtn.textContent = '実行';
-  };
+  goToStep(0);  // アップロード完了でステップ0をアクティブに
+  connectSSE();
 });
 </script>
 </body>
@@ -445,49 +611,34 @@ async def run_job(
         "tmpdir": tmpdir,
         "output_path": str(output_path),
         "created_at": now,
+        "logs": [],
+        "done": False,
+        "returncode": None,
+        "files": [],
     }
+    threading.Thread(target=_drain_process, args=(job_id,), daemon=True).start()
 
     return {"job_id": job_id}
 
 
 @app.get("/stream/{job_id}")
-async def stream_logs(job_id: str):
+async def stream_logs(job_id: str, from_: int = Query(0, alias="from")):
     job = jobs.get(job_id)
     if not job:
-        return {"error": "job not found"}
+        return JSONResponse({"error": "job not found"}, status_code=404)
 
     def generate():
-        import queue
-        import threading
-
-        process = job["process"]
-        q: queue.Queue = queue.Queue()
-
-        def _reader():
-            for line in process.stdout:
-                q.put(line)
-            q.put(None)  # 終端マーカー
-
-        threading.Thread(target=_reader, daemon=True).start()
-
+        idx = max(0, from_)
         while True:
-            try:
-                line = q.get(timeout=15)
-            except queue.Empty:
-                yield ": ping\n\n"  # 接続維持のためのハートビート
-                continue
-            if line is None:
+            logs = job["logs"]
+            while idx < len(logs):
+                yield f"data: {json.dumps({'line': logs[idx], 'idx': idx})}\n\n"
+                idx += 1  # noqa: SIM113 (intentional in generator)
+            if job["done"]:
+                yield f"data: {json.dumps({'done': True, 'returncode': job['returncode'], 'files': job['files']})}\n\n"
                 break
-            yield f"data: {json.dumps({'line': line.rstrip()})}\n\n"
-
-        process.wait()
-        output_path = Path(job["output_path"])
-        files = []
-        for suffix in [".mp4", ".srt", ".ass"]:
-            p = output_path.with_suffix(suffix)
-            if p.exists():
-                files.append({"name": p.name})
-        yield f"data: {json.dumps({'done': True, 'returncode': process.returncode, 'files': files})}\n\n"
+            yield ": ping\n\n"
+            time.sleep(0.3)
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 

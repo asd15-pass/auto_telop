@@ -265,6 +265,31 @@ HTML = """<!DOCTYPE html>
   .step-line.active { background: var(--accent); }
   .step-line.done   { background: var(--success); }
 
+  /* ---- プログレスバー ---- */
+  .progress-wrap {
+    background: var(--border);
+    border-radius: 4px;
+    height: 6px;
+    overflow: hidden;
+    margin-bottom: 10px;
+  }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    border-radius: 4px;
+    transition: width 0.5s ease, background 0.3s;
+  }
+  .progress-fill.done { background: var(--success); }
+
+  .progress-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 12px;
+  }
+
   #result { display: none; }
 </style>
 </head>
@@ -348,18 +373,74 @@ HTML = """<!DOCTYPE html>
       <div class="step-node" id="sn-4"><div class="step-dot"></div><div class="step-lbl">動画合成</div></div>
     </div>
 
+    <div class="progress-wrap"><div class="progress-fill" id="progress-fill"></div></div>
+    <div class="progress-meta">
+      <span id="progress-pct">0%</span>
+      <span id="elapsed-time">0:00</span>
+    </div>
+
     <div class="log-area" id="log"></div>
     <div class="download-list" id="downloads"></div>
   </div>
 </div>
 
 <script>
-const form   = document.getElementById('form');
-const runBtn = document.getElementById('run-btn');
-const result = document.getElementById('result');
-const log    = document.getElementById('log');
-const badge  = document.getElementById('status-badge');
-const dlList = document.getElementById('downloads');
+const form        = document.getElementById('form');
+const runBtn      = document.getElementById('run-btn');
+const result      = document.getElementById('result');
+const log         = document.getElementById('log');
+const badge       = document.getElementById('status-badge');
+const dlList      = document.getElementById('downloads');
+const progressFill = document.getElementById('progress-fill');
+const progressPct  = document.getElementById('progress-pct');
+const elapsedEl    = document.getElementById('elapsed-time');
+
+// ---- 経過時間 ----
+let startTime    = null;
+let elapsedTimer = null;
+
+function startElapsed() {
+  startTime = Date.now();
+  elapsedTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - startTime) / 1000);
+    const m = Math.floor(s / 60);
+    elapsedEl.textContent = `${m}:${String(s % 60).padStart(2, '0')}`;
+  }, 1000);
+}
+
+function stopElapsed() {
+  clearInterval(elapsedTimer);
+  elapsedTimer = null;
+}
+
+// ---- プログレスバー ----
+// ステップごとの達成パーセンテージ (0〜4)
+const STEP_PROGRESS = [5, 28, 58, 83, 93];
+
+function updateProgress(pct) {
+  progressFill.style.width = pct + '%';
+  progressPct.textContent  = pct + '%';
+  if (pct >= 100) progressFill.classList.add('done');
+  else            progressFill.classList.remove('done');
+}
+
+function resetProgress() {
+  updateProgress(0);
+  elapsedEl.textContent = '0:00';
+}
+
+// ---- ブラウザ通知 ----
+function requestNotify() {
+  if ('Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission();
+  }
+}
+
+function notify(title, body) {
+  if ('Notification' in window && Notification.permission === 'granted') {
+    new Notification(title, { body, icon: '' });
+  }
+}
 
 // ---- ステッパー ----
 const STEP_PATTERNS = [
@@ -380,6 +461,7 @@ function goToStep(n) {
   document.getElementById(`sn-${n}`).className = 'step-node active';
   if (n < 4) document.getElementById(`sl-${n}`).className = 'step-line active';
   currentStep = n;
+  updateProgress(STEP_PROGRESS[n]);
 }
 
 function completeAllSteps() {
@@ -388,6 +470,8 @@ function completeAllSteps() {
     if (i < 4) document.getElementById(`sl-${i}`).className = 'step-line done';
   }
   currentStep = 4;
+  updateProgress(100);
+  stopElapsed();
 }
 
 function resetSteps() {
@@ -396,6 +480,7 @@ function resetSteps() {
     if (i < 4) document.getElementById(`sl-${i}`).className = 'step-line';
   }
   currentStep = -1;
+  resetProgress();
 }
 
 function detectStep(line) {
@@ -461,6 +546,7 @@ function connectSSE() {
       isDone = true;
       es.close();
       activeES = null;
+      stopElapsed();
       runBtn.disabled = false;
       runBtn.textContent = '実行';
       if (data.returncode === 0) {
@@ -475,9 +561,12 @@ function connectSSE() {
           a.textContent = `⬇ ${f.name}`;
           dlList.appendChild(a);
         });
+        notify('auto_telop 完了', 'テロップ付き動画の生成が完了しました。');
       } else {
+        updateProgress(0);
         badge.className = 'status-badge badge-error';
         badge.textContent = `エラー (終了コード ${data.returncode})`;
+        notify('auto_telop エラー', `処理が失敗しました (終了コード ${data.returncode})`);
       }
     }
   };
@@ -526,6 +615,8 @@ form.addEventListener('submit', async e => {
   badge.className = 'status-badge badge-running';
   badge.textContent = '実行中...';
   resetSteps();
+  requestNotify();
+  startElapsed();
 
   let res;
   try {
